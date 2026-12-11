@@ -1,0 +1,179 @@
+name: Build Luffgram
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Clone Telegram source with submodules
+        run: |
+          git clone --recursive --depth 1 --shallow-submodules https://github.com/DrKLO/Telegram.git src
+          echo "Upstream version:"; grep APP_VERSION_NAME src/gradle.properties
+
+      - name: Apply Luffgram changes
+        working-directory: src
+        run: |
+          pip install pillow
+          cat > /tmp/luff_patch.py <<'PYEOF'
+          import re, json, glob, copy, colorsys, sys
+          from PIL import Image, ImageDraw
+
+          def rd(p): return open(p, encoding='utf-8').read()
+          def wr(p, s): open(p, 'w', encoding='utf-8').write(s)
+          def sub(path, old, new, all_=False):
+              try: s = rd(path)
+              except Exception as e:
+                  print('WARN missing file', path); return
+              if old not in s:
+                  print('WARN pattern not found in', path, ':', old[:60]); return
+              wr(path, s.replace(old, new) if all_ else s.replace(old, new, 1))
+
+          P = 'TMessagesProj/src/main/'
+          # 1. package id
+          sub('gradle.properties', 'APP_PACKAGE=org.telegram.messenger', 'APP_PACKAGE=com.luffgram.app')
+          # 2. API keys from local.properties
+          sub('TMessagesProj/build.gradle', "    defaultConfig {\n        minSdk 23\n",
+           "    defaultConfig {\n        minSdk 23\n\n"
+           "        buildConfigField \"int\", \"LUFF_API_ID\", (getProps(\"LUFF_API_ID\") ?: \"0\").toString().trim() ?: \"0\"\n"
+           "        buildConfigField \"String\", \"LUFF_API_HASH\", \"\\\"\" + (getProps(\"LUFF_API_HASH\") ?: \"\").toString().trim() + \"\\\"\"\n")
+          b = P + 'java/org/telegram/messenger/BuildVars.java'
+          s = rd(b)
+          s = re.sub(r'public static int APP_ID = \d+;', 'public static int APP_ID = BuildConfig.LUFF_API_ID;', s)
+          s = re.sub(r'public static String APP_HASH = "[0-9a-f]+";', 'public static String APP_HASH = BuildConfig.LUFF_API_HASH;', s)
+          s = s.replace('CHECK_UPDATES = true;', 'CHECK_UPDATES = false;')
+          for name in ['SAFETYNET_KEY','PLAYSTORE_APP_URL','HUAWEI_STORE_URL','GOOGLE_AUTH_CLIENT_ID','HUAWEI_APP_ID']:
+              s = re.sub(r'(public static String %s = )"[^"]*";' % name, r'\1"";', s)
+          s = s.replace('IS_BILLING_UNAVAILABLE = false;', 'IS_BILLING_UNAVAILABLE = true;')
+          s = s.replace('SUPPORTS_PASSKEYS = true;', 'SUPPORTS_PASSKEYS = false;').replace('SUPPORTS_FPNV = true;', 'SUPPORTS_FPNV = false;')
+          wr(b, s)
+          print('BuildVars:', [l.strip() for l in s.splitlines() if 'APP_ID =' in l or 'APP_HASH =' in l])
+          # 3. app name
+          for f in glob.glob(P + 'res/values*/strings.xml'):
+              t = rd(f)
+              t2 = re.sub(r'(<string name="AppName">)[^<]*(</string>)', r'\1Luffgram\2', t)
+              t2 = re.sub(r'(<string name="AppNameBeta">)[^<]*(</string>)', r'\1Luffgram Beta\2', t2)
+              if t2 != t: wr(f, t2)
+          # 4. contacts sync account type
+          sub(P + 'java/org/telegram/messenger/ContactsController.java', '"org.telegram.messenger"', '"com.luffgram.app"', True)
+          for f in ['auth.xml', 'sync_contacts.xml', 'auth_menu.xml']:
+              sub(P + 'res/xml/' + f, '"org.telegram.messenger"', '"com.luffgram.app"', True)
+          # 5. google-services.json: accept new applicationId
+          for jf in glob.glob('TMessagesProj_App*/google-services.json'):
+              d = json.load(open(jf))
+              pk = lambda c: c['client_info']['android_client_info']['package_name']
+              if not any(pk(c) == 'com.luffgram.app' for c in d['client']):
+                  n = copy.deepcopy(d['client'][0]); n['client_info']['android_client_info']['package_name'] = 'com.luffgram.app'
+                  d['client'].append(n); json.dump(d, open(jf, 'w'), indent=2)
+          # 6. theme: recolor Night
+          ORANGE_H, BLUE_H = 26/360, 212/360
+          out = []
+          for line in rd(P + 'assets/night.attheme').splitlines():
+              m = re.match(r'^([A-Za-z0-9_]+)=(-?\d+)$', line.strip())
+              if not m: out.append(line); continue
+              key, v = m.group(1), int(m.group(2)); u = v & 0xFFFFFFFF
+              a, r, g, bl = (u>>24)&255, (u>>16)&255, (u>>8)&255, u&255
+              h, sa, val = colorsys.rgb_to_hsv(r/255, g/255, bl/255); nr, ng, nb = r, g, bl
+              bluish = 0.50 <= h <= 0.75 and sa > 0.15
+              if bluish and val < 0.45:
+                  nr = ng = nb = int(round(val*0.62*255)); nb = min(255, nb+2)
+              elif bluish:
+                  if key.startswith('chat_in') or 'Link' in key or 'link' in key: nh, ns = BLUE_H, max(0.55, min(sa, 0.85))
+                  else: nh, ns = ORANGE_H, max(0.75, min(sa*1.1, 0.95))
+                  nv = max(val, 0.78) if val > 0.6 else val
+                  rr, gg, bb = colorsys.hsv_to_rgb(nh, ns, nv); nr, ng, nb = int(rr*255), int(gg*255), int(bb*255)
+              elif sa < 0.2 and val < 0.2:
+                  nr = ng = nb = int(round(val*0.7*255))
+              nu = (a<<24)|(nr<<16)|(ng<<8)|nb
+              out.append('%s=%d' % (key, nu - (1<<32) if nu >= (1<<31) else nu))
+          wr(P + 'assets/night.attheme', '\n'.join(out) + '\n')
+          # 7. icons
+          BG=(14,14,15,255); OR=(255,122,26,255); BL=(58,150,255,255)
+          def glyph(size, pad):
+              S=size*4; im=Image.new('RGBA',(S,S),(0,0,0,0)); d=ImageDraw.Draw(im)
+              box=S*pad; x0=(S-box)/2; y0=(S-box)/2; t=box*0.22
+              d.rounded_rectangle([x0+box*0.18,y0+box*0.08,x0+box*0.18+t,y0+box*0.92],radius=t/2,fill=OR)
+              d.rounded_rectangle([x0+box*0.18,y0+box*0.92-t,x0+box*0.82,y0+box*0.92],radius=t/2,fill=OR)
+              r=t*0.62; cx,cy=x0+box*0.80,y0+box*0.20; d.ellipse([cx-r,cy-r,cx+r,cy+r],fill=BL)
+              return im.resize((size,size), Image.LANCZOS)
+          for dn in ['mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi']:
+              p = P + 'res/mipmap-%s/' % dn
+              def size_of(n):
+                  try: return Image.open(p+n+'.png').size[0]
+                  except Exception: return None
+              for n in ['icon_foreground','icon_foreground_round','icon_foreground_sa']:
+                  z = size_of(n)
+                  if z: glyph(z,0.5).save(p+n+'.png')
+              for n in ['icon_background_clip','icon_background_clip_round']:
+                  z = size_of(n)
+                  if z: Image.new('RGBA',(z,z),BG).save(p+n+'.png')
+              for n, circle in [('ic_launcher',False),('ic_launcher_round',True)]:
+                  z = size_of(n)
+                  if not z: continue
+                  m = Image.new('L',(z*4,z*4),0); md = ImageDraw.Draw(m)
+                  if circle: md.ellipse([0,0,z*4-1,z*4-1],fill=255)
+                  else: md.rounded_rectangle([0,0,z*4-1,z*4-1],radius=z*4*0.22,fill=255)
+                  m = m.resize((z,z),Image.LANCZOS); bg = Image.new('RGBA',(z,z),BG); g = glyph(z,0.62); bg.paste(g,(0,0),g)
+                  base = Image.new('RGBA',(z,z),(0,0,0,0)); base.paste(bg,(0,0),m); base.save(p+n+'.png')
+          R = P + 'res/'
+          wr(R+'drawable/icon_background_sa.xml', '<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android">\n    <solid android:color="#0E0E0F" />\n</shape>\n')
+          wr(R+'drawable/icon_plane.xml', '<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:fillColor="#FFFFFFFF" android:pathData="M36,30 L50,30 L50,66 L74,66 L74,78 L36,78 Z" />\n</vector>\n')
+          wr(R+'drawable/tg_splash_320.xml', '<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="240dp" android:height="240dp" android:viewportWidth="108" android:viewportHeight="108">\n    <path android:fillColor="#FF7A1A" android:pathData="M36,30 L50,30 L50,66 L74,66 L74,78 L36,78 Z" />\n    <path android:fillColor="#3A96FF" android:pathData="M68,30 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />\n</vector>\n')
+          for f in ['values-v31/styles.xml', 'values-night/styles.xml']:
+              try:
+                  t = rd(R+f); t = re.sub(r'(<item name="android:windowSplashScreenBackground">)[^<]*(</item>)', r'\1#0E0E0F\2', t); wr(R+f, t)
+              except Exception: print('WARN', f)
+          print('Luffgram patch applied')
+          PYEOF
+          python3 /tmp/luff_patch.py
+          # arm64 only: 4x faster build, fits any modern phone
+          sed -i 's/abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"/abiFilters "arm64-v8a"/' TMessagesProj_AppStandalone/build.gradle
+          grep -n abiFilters TMessagesProj_AppStandalone/build.gradle
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android SDK / NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Write local.properties
+        working-directory: src
+        env:
+          LUFF_API_ID: ${{ secrets.LUFF_API_ID }}
+          LUFF_API_HASH: ${{ secrets.LUFF_API_HASH }}
+        run: |
+          test -n "$LUFF_API_ID" || { echo "::error::Не задан секрет LUFF_API_ID"; exit 1; }
+          test -n "$LUFF_API_HASH" || { echo "::error::Не задан секрет LUFF_API_HASH"; exit 1; }
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "LUFF_API_ID=$LUFF_API_ID"
+            echo "LUFF_API_HASH=$LUFF_API_HASH"
+          } > local.properties
+
+      - name: Build APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find src/TMessagesProj_AppStandalone -name "*.apk" -path "*release*" -exec cp {} out/Luffgram.apk \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Luffgram-apk
+          path: out/Luffgram.apk
